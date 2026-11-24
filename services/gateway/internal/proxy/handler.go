@@ -79,7 +79,7 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		branchID = "main"
 	}
 	if actorID == "" {
-		actorID = "anonymous"
+		actorID = "00000000-0000-0000-0000-000000000000"
 	}
 	if transcriptID == "" {
 		transcriptID = uuid.NewString()
@@ -142,8 +142,11 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	flusher, hasFlusher := w.(http.Flusher)
 
+	const finishOverlapBytes = 128
 	var streamBuffer bytes.Buffer
 	scratch := make([]byte, 4096)
+	overlapBuf := make([]byte, 0, finishOverlapBytes+len(scratch))
+	prevTail := make([]byte, 0, finishOverlapBytes)
 	isClean := false
 
 outerLoop: // FIX #2: labeled break exits the for-loop, not just the select block
@@ -165,8 +168,18 @@ outerLoop: // FIX #2: labeled break exits the for-loop, not just the select bloc
 				if hasFlusher {
 					flusher.Flush()
 				}
-				if prov.FinishDetector(chunk) {
-					isClean = true
+				if !isClean {
+					// Scan tail overlap + current chunk so finish markers split across reads still match.
+					window := append(overlapBuf[:0], prevTail...)
+					window = append(window, chunk...)
+					if prov.FinishDetector(window) {
+						isClean = true
+					}
+					if len(window) > finishOverlapBytes {
+						prevTail = append(prevTail[:0], window[len(window)-finishOverlapBytes:]...)
+					} else {
+						prevTail = append(prevTail[:0], window...)
+					}
 				}
 			}
 			if readErr != nil {
@@ -251,20 +264,61 @@ func parseRequestPayload(provider string, body []byte) (model string, turns []qu
 	var parsed struct {
 		Model    string `json:"model"`
 		Messages []struct {
-			Role    string `json:"role"`
-			Content string `json:"content"`
+			Role    string          `json:"role"`
+			Content json.RawMessage `json:"content"`
 		} `json:"messages"`
+		Contents []struct {
+			Role  string `json:"role"`
+			Parts []struct {
+				Text string `json:"text"`
+			} `json:"parts"`
+		} `json:"contents"`
 	}
 
 	if err := json.Unmarshal(body, &parsed); err == nil {
 		model = parsed.Model
+		nowMs := time.Now().UnixMilli()
+
 		for _, m := range parsed.Messages {
 			// Note: system messages are stripped before enqueue (§3.3)
-			if strings.ToLower(m.Role) != "system" && m.Content != "" {
+			if strings.ToLower(m.Role) == "system" {
+				continue
+			}
+			text := extractMessageContent(m.Content)
+			if text != "" {
 				turns = append(turns, queue.Turn{
 					Role:      m.Role,
-					Content:   m.Content,
-					Timestamp: time.Now().UnixMilli(),
+					Content:   text,
+					Timestamp: nowMs,
+				})
+			}
+		}
+
+		// Gemini format: contents[].parts[].text
+		for _, c := range parsed.Contents {
+			role := strings.ToLower(c.Role)
+			if role == "system" {
+				continue
+			}
+			if role == "" {
+				role = "user"
+			} else if role == "model" {
+				role = "assistant"
+			}
+			var sb strings.Builder
+			for _, p := range c.Parts {
+				if p.Text != "" {
+					if sb.Len() > 0 {
+						sb.WriteByte('\n')
+					}
+					sb.WriteString(p.Text)
+				}
+			}
+			if sb.Len() > 0 {
+				turns = append(turns, queue.Turn{
+					Role:      role,
+					Content:   sb.String(),
+					Timestamp: nowMs,
 				})
 			}
 		}
@@ -273,6 +327,39 @@ func parseRequestPayload(provider string, body []byte) (model string, turns []qu
 		model = "default-" + provider
 	}
 	return model, turns
+}
+
+func extractMessageContent(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return ""
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err == nil {
+			return s
+		}
+		return ""
+	}
+	if trimmed[0] == '[' {
+		var blocks []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		}
+		if err := json.Unmarshal(trimmed, &blocks); err == nil {
+			var sb strings.Builder
+			for _, b := range blocks {
+				if b.Text != "" && (b.Type == "" || b.Type == "text") {
+					if sb.Len() > 0 {
+						sb.WriteByte('\n')
+					}
+					sb.WriteString(b.Text)
+				}
+			}
+			return sb.String()
+		}
+	}
+	return ""
 }
 
 func extractCompletionTurn(provider string, buf []byte) queue.Turn {

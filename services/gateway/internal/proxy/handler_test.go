@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -225,5 +226,122 @@ func TestProxyFallbackToWALOnQueueFailure(t *testing.T) {
 	defer wal.mu.Unlock()
 	if len(wal.records) != 1 {
 		t.Fatalf("expected 1 record persisted to WAL on queue failure, got %d", len(wal.records))
+	}
+}
+
+func TestProxySplitFinishMarkerAcrossChunks(t *testing.T) {
+	upstreamSrv, handler, publisher, _ := setupTestProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher := w.(http.Flusher)
+
+		w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"Chunked\"}}]}\n\n"))
+		flusher.Flush()
+		time.Sleep(5 * time.Millisecond)
+
+		// Split "data: [DONE]" across two separate flushes/reads
+		w.Write([]byte("data: [DO"))
+		flusher.Flush()
+		time.Sleep(5 * time.Millisecond)
+
+		w.Write([]byte("NE]\n\n"))
+		flusher.Flush()
+	})
+	defer upstreamSrv.Close()
+
+	reqBody := `{"model":"gpt-4o","messages":[{"role":"user","content":"Hi"}]}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(reqBody))
+	req.Header.Set("X-Workspace-Id", "ws-1")
+	req.Header.Set("X-Provider", "test-openai")
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	publisher.mu.Lock()
+	defer publisher.mu.Unlock()
+	if len(publisher.enqueued) != 1 {
+		t.Fatalf("expected 1 event enqueued when finish token splits across reads, got %d", len(publisher.enqueued))
+	}
+}
+
+func TestProxyParsesGeminiAndAnthropicPayloads(t *testing.T) {
+	upstreamSrv, handler, publisher, _ := setupTestProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher := w.(http.Flusher)
+		w.Write([]byte("data: [DONE]\n\n"))
+		flusher.Flush()
+	})
+	defer upstreamSrv.Close()
+
+	// Gemini contents[] format
+	geminiReq := httptest.NewRequest(http.MethodPost, "/v1/models/gemini-2.0-flash:streamGenerateContent",
+		bytes.NewBufferString(`{"contents":[{"role":"user","parts":[{"text":"Use Redis Streams"}]}]}`))
+	geminiReq.Header.Set("X-Workspace-Id", "ws-1")
+	geminiReq.Header.Set("X-Provider", "test-openai")
+	handler.ServeHTTP(httptest.NewRecorder(), geminiReq)
+
+	// Anthropic content-block array format
+	anthropicReq := httptest.NewRequest(http.MethodPost, "/v1/messages",
+		bytes.NewBufferString(`{"model":"claude-sonnet-4","messages":[{"role":"user","content":[{"type":"text","text":"Use Ed25519 JWTs"}]}]}`))
+	anthropicReq.Header.Set("X-Workspace-Id", "ws-1")
+	anthropicReq.Header.Set("X-Provider", "test-openai")
+	handler.ServeHTTP(httptest.NewRecorder(), anthropicReq)
+
+	publisher.mu.Lock()
+	defer publisher.mu.Unlock()
+	if len(publisher.enqueued) != 2 {
+		t.Fatalf("expected 2 events enqueued, got %d", len(publisher.enqueued))
+	}
+	if publisher.enqueued[0].Turns[0].Content != "Use Redis Streams" {
+		t.Fatalf("unexpected Gemini turn: %+v", publisher.enqueued[0].Turns)
+	}
+	if publisher.enqueued[1].Turns[0].Content != "Use Ed25519 JWTs" {
+		t.Fatalf("unexpected Anthropic turn: %+v", publisher.enqueued[1].Turns)
+	}
+	if publisher.enqueued[0].ActorID != "00000000-0000-0000-0000-000000000000" {
+		t.Fatalf("expected zero UUID default actor_id, got %q", publisher.enqueued[0].ActorID)
+	}
+}
+
+func TestLocalWALReplay(t *testing.T) {
+	walPath := filepath.Join(t.TempDir(), "gateway.wal")
+	wal, err := proxy.NewLocalWAL(walPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wal.Close()
+
+	ev1 := `{"idempotency_key":"k1","workspace_id":"ws-1","branch_id":"main","transcript_id":"t1","actor_id":"00000000-0000-0000-0000-000000000000","provider":"openai","model":"gpt-4o","turns":[],"usage":{},"completed_at_ms":1}`
+	ev2 := `{"idempotency_key":"k2","workspace_id":"ws-1","branch_id":"main","transcript_id":"t2","actor_id":"00000000-0000-0000-0000-000000000000","provider":"openai","model":"gpt-4o","turns":[],"usage":{},"completed_at_ms":2}`
+	if err := wal.Write("k1", []byte(ev1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := wal.Write("k2", []byte(ev2)); err != nil {
+		t.Fatal(err)
+	}
+
+	// First record fails, second succeeds -> 1 replayed, 1 retained
+	pub := &MockPublisher{failTimes: 1}
+	replayed, replayErr := wal.Replay(context.Background(), pub)
+	if replayErr == nil {
+		t.Fatal("expected partial replay error")
+	}
+	if replayed != 1 || len(pub.enqueued) != 1 || pub.enqueued[0].IdempotencyKey != "k2" {
+		t.Fatalf("unexpected first replay state: replayed=%d enqueued=%+v", replayed, pub.enqueued)
+	}
+
+	// Retry remaining record -> succeeds cleanly and empties WAL
+	replayed2, replayErr2 := wal.Replay(context.Background(), pub)
+	if replayErr2 != nil {
+		t.Fatalf("unexpected second replay error: %v", replayErr2)
+	}
+	if replayed2 != 1 || len(pub.enqueued) != 2 {
+		t.Fatalf("expected remaining record replayed, got replayed2=%d total=%d", replayed2, len(pub.enqueued))
+	}
+
+	replayed3, replayErr3 := wal.Replay(context.Background(), pub)
+	if replayErr3 != nil || replayed3 != 0 {
+		t.Fatalf("expected empty WAL on third replay, got replayed3=%d err=%v", replayed3, replayErr3)
 	}
 }

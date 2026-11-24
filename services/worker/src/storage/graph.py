@@ -1,5 +1,6 @@
 import re
 import logging
+import uuid
 from typing import Optional, List, Dict, Any
 import psycopg
 from psycopg.rows import dict_row
@@ -12,6 +13,8 @@ from .vector import generate_embeddings
 from .cache import invalidate_branch_cache, broadcast_mutation
 
 logger = logging.getLogger(__name__)
+
+ZERO_UUID = "00000000-0000-0000-0000-000000000000"
 
 # FIX #1: slug sanitizer — all LLM-produced IDs must pass before entering Cypher
 SLUG_RE = re.compile(r'^[a-z0-9][a-z0-9\-_]{0,127}$')
@@ -148,6 +151,11 @@ async def commit_to_graph_and_vector(
     db_url: Optional[str] = None,
     conn: Optional[psycopg.AsyncConnection] = None,
     redis_client: Optional[aioredis.Redis] = None,
+    actor_id: Optional[str] = None,
+    provider: str = "unknown",
+    model: str = "unknown",
+    prompt_tokens: int = 0,
+    completion_tokens: int = 0,
 ) -> Dict[str, Any]:
     """
     Persists validated extraction entities to Apache AGE per-tenant graph and pgvector
@@ -156,8 +164,8 @@ async def commit_to_graph_and_vector(
     2. Upsert vertices to Apache AGE via safe MERGE Cypher (FIX #1, #6)
     3. Upsert embeddings to entity_embeddings table with new_version
     4. Upsert edges to Apache AGE via safe MATCH & MERGE Cypher
-    5. Write audit entry to context_commits table (FIX #14)
-    6. Strip raw_payload on transcript and mark extraction_done=TRUE (FIX #7)
+    5. Upsert transcripts row (raw_payload = NULL, extraction_done = TRUE) to satisfy FK (FIX #7)
+    6. Write audit entry to context_commits table (FIX #14)
     7. Invalidate branch cache and broadcast mutation to collaborative clients
 
     Conflicting nodes/edges (see orchestration.conflicts) are withheld from steps 2-4
@@ -165,6 +173,8 @@ async def commit_to_graph_and_vector(
     """
     graph_name = graph_name_for(org_id or workspace_id)
     safe_branch_id(branch_id)
+    resolved_transcript_id = transcript_id or str(uuid.uuid4())
+    resolved_actor_id = actor_id if (actor_id and actor_id != "anonymous") else ZERO_UUID
 
     # Validate all nodes and edges upfront before initiating transaction
     validated_nodes = []
@@ -208,10 +218,23 @@ async def commit_to_graph_and_vector(
                     raise ValueError(f"Branch not found or inactive: {branch_id}")
                 new_version = branch_row["mutation_version"]
 
+            # Step 1b: Upsert transcript row upfront so both context_conflicts and context_commits FKs succeed (FIX #7)
+            await conn.execute("""
+                INSERT INTO transcripts
+                    (id, workspace_id, branch_id, actor_id, provider, model,
+                     stream_status, prompt_tokens, completion_tokens, raw_payload, extraction_done)
+                VALUES (%s, %s, %s, %s, %s, %s, 'completed', %s, %s, NULL, TRUE)
+                ON CONFLICT (id) DO UPDATE
+                    SET raw_payload = NULL, extraction_done = TRUE;
+            """, (
+                resolved_transcript_id, workspace_id, branch_id, resolved_actor_id,
+                provider, model, prompt_tokens, completion_tokens,
+            ))
+
             # Conflict gate: withhold conflicting entities, record proposals in the same transaction
             state = await load_branch_state(conn, graph_name, branch_id, extraction)
             clean, conflicts = detect_conflicts(extraction, vectors, state)
-            await record_conflicts(conn, workspace_id, branch_id, transcript_id, new_version, conflicts)
+            await record_conflicts(conn, workspace_id, branch_id, resolved_transcript_id, new_version, conflicts)
             keep_nodes = {n.id for n in clean.nodes}
             keep_edges = {(e.source_id, e.target_id, e.edge_type.value) for e in clean.edges}
 
@@ -265,14 +288,7 @@ async def commit_to_graph_and_vector(
                     (workspace_id, branch_id, transcript_id, mutation_version,
                      nodes_written, edges_written)
                 VALUES (%s, %s, %s, %s, %s, %s);
-            """, (workspace_id, branch_id, transcript_id, new_version, nodes_written, edges_written))
-
-            # Step 6: Mark transcript raw_payload as extractable-to-null (FIX #7)
-            await conn.execute("""
-                UPDATE transcripts
-                SET raw_payload = NULL, extraction_done = TRUE
-                WHERE id = %s;
-            """, (transcript_id,))
+            """, (workspace_id, branch_id, resolved_transcript_id, new_version, nodes_written, edges_written))
 
         # Step 7: Post-transaction cache invalidation and Liveblocks broadcast
         await invalidate_branch_cache(workspace_id, branch_id, new_version, redis_client=redis_client)

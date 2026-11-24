@@ -187,18 +187,19 @@ async def test_atomic_transaction_full_flow():
         assert "api-gateway" in cypher_edges[0]
         assert "redis-queue" in cypher_edges[0]
 
-        # 6. Audit commit record
+        # 6. Transcript upserted with raw_payload=NULL before context_commits FK insert
+        transcript_inserts = [entry for entry in mock_conn.executed_queries if "INSERT INTO transcripts" in entry["query"]]
+        assert len(transcript_inserts) == 1
+        assert "raw_payload" in transcript_inserts[0]["query"]
+        assert "extraction_done" in transcript_inserts[0]["query"]
+
+        # 7. Audit commit record (after transcript upsert)
         audit_inserts = [entry for entry in mock_conn.executed_queries if "INSERT INTO context_commits" in entry["query"]]
         assert len(audit_inserts) == 1
         assert audit_inserts[0]["params"][3] == 43  # mutation_version
         assert audit_inserts[0]["params"][4] == 2   # nodes_written
         assert audit_inserts[0]["params"][5] == 1   # edges_written
-
-        # 7. Transcript raw_payload stripped
-        transcript_updates = [entry for entry in mock_conn.executed_queries if "UPDATE transcripts" in entry["query"]]
-        assert len(transcript_updates) == 1
-        assert "raw_payload = NULL" in transcript_updates[0]["query"]
-        assert "extraction_done = TRUE" in transcript_updates[0]["query"]
+        assert queries.index(transcript_inserts[0]["query"]) < queries.index(audit_inserts[0]["query"])
 
         # 8. Post-transaction notifications dispatched
         mock_inv.assert_awaited_once_with("ws-uuid-1", "branch-uuid-1", 43, redis_client=mock_redis)

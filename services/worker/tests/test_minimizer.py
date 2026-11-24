@@ -1,4 +1,6 @@
+from unittest.mock import AsyncMock, MagicMock
 import pytest
+from services.worker.src.extractor import ContextExtractor
 from services.worker.src.minimizer import (
     minimize_transcript,
     estimate_tokens,
@@ -68,3 +70,30 @@ def test_format_turns_for_llm():
     formatted = format_turns_for_llm(turns)
     assert "USER: Let's use Kafka." in formatted
     assert "ASSISTANT: Kafka provides partitioned topics." in formatted
+
+
+def test_architectural_markers_preserve_general_stack_terms():
+    turns = [
+        {"role": "user", "content": "Hello!"},
+        {"role": "assistant", "content": "Hi there!"},
+        {"role": "user", "content": "Can you update the JWT OAuth2 webhook endpoint?"},
+        {"role": "assistant", "content": "Sure, added RBAC and rate limit checks on the endpoint."},
+    ]
+    minimized = minimize_transcript(turns)
+    assert len(minimized) == 2
+    assert "JWT" in minimized[0]["content"]
+    assert "RBAC" in minimized[1]["content"]
+
+
+@pytest.mark.asyncio
+async def test_async_extractor_uses_aio_client():
+    extractor = ContextExtractor(api_key="")
+    mock_client = MagicMock()
+    mock_client.aio.models.generate_content = AsyncMock(
+        return_value=MagicMock(text='{"has_meaningful_context": false, "nodes": [], "edges": []}')
+    )
+    extractor.client = mock_client
+
+    res = await extractor.extract_context("USER: Use OAuth2.")
+    assert res.has_meaningful_context is False
+    mock_client.aio.models.generate_content.assert_awaited_once()

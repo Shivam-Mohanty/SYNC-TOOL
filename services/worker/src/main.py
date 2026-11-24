@@ -74,12 +74,18 @@ async def process_transcript(
             org_id=event.get("org_id", workspace_id)
         )
     else:
+        usage = event.get("usage") or {}
         await commit_to_graph_and_vector(
             workspace_id=workspace_id,
             branch_id=branch_id,
             transcript_id=event.get("transcript_id", ""),
             extraction=result,
-            org_id=event.get("org_id", workspace_id)
+            org_id=event.get("org_id", workspace_id),
+            actor_id=event.get("actor_id"),
+            provider=event.get("provider", "unknown"),
+            model=event.get("model", "unknown"),
+            prompt_tokens=int(usage.get("prompt_tokens", 0)),
+            completion_tokens=int(usage.get("completion_tokens", 0)),
         )
     return True
 

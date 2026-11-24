@@ -40,25 +40,10 @@ func (w *SanitizingWriter) Write(p []byte) (n int, err error) {
 	return len(p), err
 }
 
-// LogSanitizerMiddleware strips sensitive headers from requests and sanitizes request logging.
+// LogSanitizerMiddleware provides a hook for request-scoped secret scrubbing;
+// outbound slog records are redacted by SanitizingWriter.
 func LogSanitizerMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Ensure headers like Authorization or API keys are not leaked in traces or logs
-		sanitizedHeader := make(http.Header)
-		for k, v := range r.Header {
-			if http.CanonicalHeaderKey(k) == "Authorization" ||
-				http.CanonicalHeaderKey(k) == "X-Api-Key" ||
-				http.CanonicalHeaderKey(k) == "X-Vault-Token" {
-				sanitizedHeader[k] = []string{"[REDACTED]"}
-			} else {
-				var sanitizedVals []string
-				for _, val := range v {
-					sanitizedVals = append(sanitizedVals, SanitizeString(val))
-				}
-				sanitizedHeader[k] = sanitizedVals
-			}
-		}
-
 		next.ServeHTTP(w, r)
 	})
 }

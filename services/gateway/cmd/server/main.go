@@ -12,6 +12,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	chimw "github.com/go-chi/chi/v5/middleware"
+	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/redis/go-redis/v9"
 	"github.com/sync-tool/gateway/internal/auth"
 	"github.com/sync-tool/gateway/internal/middleware"
@@ -58,7 +59,7 @@ func main() {
 	cancelPing()
 	publisher = queue.NewRedisPublisher(rdb, "queue:transcripts:completed")
 
-	// 2. Initialize WAL
+	// 2. Initialize WAL & replay any pending events from prior outage
 	walPath := os.Getenv("WAL_PATH")
 	if walPath == "" {
 		walPath = "./data/wal/gateway.wal"
@@ -68,14 +69,30 @@ func main() {
 		logger.Error("failed to initialize WAL fallback", "err", err)
 	} else {
 		defer wal.Close()
+		replayCtx, cancelReplay := context.WithTimeout(context.Background(), 10*time.Second)
+		replayed, replayErr := wal.Replay(replayCtx, publisher)
+		cancelReplay()
+		if replayErr != nil {
+			logger.Warn("startup WAL replay finished with errors", "replayed", replayed, "err", replayErr)
+		} else if replayed > 0 {
+			logger.Info("startup WAL replay completed", "replayed", replayed)
+		}
 	}
 
 	// 3. Key Resolver setup
 	dbURL := os.Getenv("DATABASE_URL")
 	var keyResolver auth.KeyResolver
 	if dbURL != "" {
-		db, err := sql.Open("postgres", dbURL)
-		if err == nil {
+		db, err := sql.Open("pgx", dbURL)
+		if err != nil {
+			logger.Error("failed to open postgres connection", "err", err)
+		} else {
+			defer db.Close()
+			ctxDB, cancelDB := context.WithTimeout(context.Background(), 2*time.Second)
+			if pingErr := db.PingContext(ctxDB); pingErr != nil {
+				logger.Warn("postgres ping failed; VaultDBKeyResolver may fail until DB is ready", "err", pingErr)
+			}
+			cancelDB()
 			keyResolver = auth.NewVaultDBKeyResolver(db, vaultAddr, vaultToken)
 			logger.Info("using Vault+Postgres key resolver")
 		}

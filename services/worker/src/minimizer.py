@@ -20,11 +20,13 @@ TRIVIAL_PATTERNS = re.compile(
 # Architectural keywords: if present, the turn is considered meaningful architectural context
 ARCHITECTURAL_MARKERS = re.compile(
     r"\b(component|decision|constraint|task|architecture|database|storage|"
-    r"postgresql|postgres|apache age|\bage graph\b|cypher|redis stream|redis streams|kafka|vault transit|"
+    r"postgresql|postgres|apache age|\bage graph\b|cypher|redis stream|redis streams|redis|kafka|vault transit|"
     r"hashicorp vault|cloud kms|\bkms\b|\bdek\b|\bkek\b|envelope encryption|aes-256-gcm|wipebytes|"
     r"graphql|grpc|pgvector|text-embedding-3-small|embedding vector|hnsw|"
     r"context_commits|mutation_version|liveblocks|p99 ttft|sse stream|streamgate|"
-    r"api gateway proxy)\b",
+    r"api gateway proxy|oauth|oauth2|jwt|ed25519|webhook|websocket|schema|migration|"
+    r"endpoint|cache|queue|throughput|microservice|auth|encryption|kubernetes|docker|"
+    r"rate limit|rbac|ttl|transaction|sla)\b",
     re.IGNORECASE
 )
 

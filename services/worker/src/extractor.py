@@ -56,8 +56,8 @@ class ContextExtractor:
             logger.warning("No GEMINI_API_KEY provided; returning empty context")
             return ContextExtractionResult(has_meaningful_context=False)
 
-        # Call Gemini Flash with structured output schema
-        response = self.client.models.generate_content(
+        # Call Gemini Flash asynchronously with structured output schema
+        response = await self.client.aio.models.generate_content(
             model=self.model,
             contents=transcript_text,
             config=types.GenerateContentConfig(
