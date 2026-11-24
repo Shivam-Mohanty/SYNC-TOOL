@@ -7,7 +7,8 @@ import redis.asyncio as aioredis
 
 from ..config import config
 from ..models import ContextExtractionResult, NodeType, EdgeType
-from .vector import generate_embedding
+from ..orchestration.conflicts import load_branch_state, detect_conflicts, record_conflicts
+from .vector import generate_embeddings
 from .cache import invalidate_branch_cache, broadcast_mutation
 
 logger = logging.getLogger(__name__)
@@ -84,6 +85,20 @@ def safe_org_id(value: str) -> str:
         raise ValueError(f"Unsafe org_id rejected: {value!r}")
     return value
 
+def safe_branch_id(value: str) -> str:
+    """Validates branch_id (UUID or slug) before it is interpolated into Cypher."""
+    if not isinstance(value, str) or not ORG_ID_RE.match(value):
+        raise ValueError(f"Unsafe branch_id rejected: {value!r}")
+    return value
+
+def graph_name_for(org_id: str) -> str:
+    """Per-tenant AGE graph name (FIX #6)."""
+    return f"workspace_graph_{safe_org_id(org_id).replace('-', '')}"
+
+async def use_age(conn: psycopg.AsyncConnection) -> None:
+    await conn.execute("LOAD 'age';")
+    await conn.execute("SET search_path = ag_catalog, '$user', public;")
+
 
 async def get_last_extraction_ts(
     workspace_id: str,
@@ -144,9 +159,12 @@ async def commit_to_graph_and_vector(
     5. Write audit entry to context_commits table (FIX #14)
     6. Strip raw_payload on transcript and mark extraction_done=TRUE (FIX #7)
     7. Invalidate branch cache and broadcast mutation to collaborative clients
+
+    Conflicting nodes/edges (see orchestration.conflicts) are withheld from steps 2-4
+    and parked in context_conflicts for human sign-off.
     """
-    clean_org = safe_org_id(org_id or workspace_id)
-    graph_name = f"workspace_graph_{clean_org.replace('-', '')}"  # FIX #6: per-tenant graph
+    graph_name = graph_name_for(org_id or workspace_id)
+    safe_branch_id(branch_id)
 
     # Validate all nodes and edges upfront before initiating transaction
     validated_nodes = []
@@ -164,6 +182,10 @@ async def commit_to_graph_and_vector(
         etype = safe_label(edge.edge_type.value)
         validated_edges.append((src, tgt, etype))
 
+    # 384-dim local embeddings, batched and computed before the transaction holds any locks
+    vecs = await generate_embeddings([f"{name}: {raw}" for _, _, name, _, raw in validated_nodes])
+    vectors = {v[0]: vec for v, vec in zip(validated_nodes, vecs)}
+
     close_conn = False
     if conn is None:
         conn = await psycopg.AsyncConnection.connect(db_url or config.db_url)
@@ -171,9 +193,7 @@ async def commit_to_graph_and_vector(
 
     try:
         async with conn.transaction():
-            # Initialize AGE catalog
-            await conn.execute("LOAD 'age';")
-            await conn.execute("SET search_path = ag_catalog, '$user', public;")
+            await use_age(conn)
 
             # Step 1: Bump version FIRST and use returned value everywhere below (FIX #5)
             async with conn.cursor(row_factory=dict_row) as cur:
@@ -188,22 +208,28 @@ async def commit_to_graph_and_vector(
                     raise ValueError(f"Branch not found or inactive: {branch_id}")
                 new_version = branch_row["mutation_version"]
 
+            # Conflict gate: withhold conflicting entities, record proposals in the same transaction
+            state = await load_branch_state(conn, graph_name, branch_id, extraction)
+            clean, conflicts = detect_conflicts(extraction, vectors, state)
+            await record_conflicts(conn, workspace_id, branch_id, transcript_id, new_version, conflicts)
+            keep_nodes = {n.id for n in clean.nodes}
+            keep_edges = {(e.source_id, e.target_id, e.edge_type.value) for e in clean.edges}
+
             nodes_written = 0
             for nid, label, name, summ, raw_summary in validated_nodes:
+                if nid not in keep_nodes:
+                    continue
                 # FIX #1: parameterized Cypher generation with validated slugs and labels
                 cypher_vertex = f"""
                     SELECT * FROM cypher('{graph_name}', $$
                         MERGE (v:{label} {{id: '{nid}'}})
-                        ON CREATE SET v.name='{name}', v.summary='{summ}',
-                                      v.branch_id='{branch_id}', v.updated_at=timestamp()
-                        ON MATCH  SET v.summary='{summ}', v.updated_at=timestamp()
+                        SET v.name='{name}', v.summary='{summ}',
+                            v.branch_id='{branch_id}', v.updated_at=timestamp()
                         RETURN v
                     $$) AS (v agtype);
                 """
                 await conn.execute(cypher_vertex)
-
-                # Generate 1536-dim embedding vector
-                vec = await generate_embedding(f"{name}: {raw_summary}")
+                vec = vectors[nid]
 
                 # Upsert into pgvector entity_embeddings table with new_version
                 await conn.execute("""
@@ -221,6 +247,8 @@ async def commit_to_graph_and_vector(
 
             edges_written = 0
             for src, tgt, etype in validated_edges:
+                if (src, tgt, etype) not in keep_edges:
+                    continue
                 cypher_edge = f"""
                     SELECT * FROM cypher('{graph_name}', $$
                         MATCH (a {{id:'{src}'}}), (b {{id:'{tgt}'}})
@@ -260,7 +288,8 @@ async def commit_to_graph_and_vector(
         return {
             "mutation_version": new_version,
             "nodes_written": nodes_written,
-            "edges_written": edges_written
+            "edges_written": edges_written,
+            "conflicts_raised": len(conflicts),
         }
     finally:
         if close_conn:

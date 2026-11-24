@@ -8,7 +8,7 @@ CREATE EXTENSION IF NOT EXISTS vector;
 CREATE EXTENSION IF NOT EXISTS age;
 
 LOAD 'age';
-SET search_path = ag_catalog, "$user", public;
+SET search_path = public, ag_catalog, "$user";
 
 -- Workspaces
 CREATE TABLE IF NOT EXISTS workspaces (

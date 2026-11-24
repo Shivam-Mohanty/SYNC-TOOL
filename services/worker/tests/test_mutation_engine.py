@@ -14,6 +14,20 @@ from services.worker.src.models import (
     EdgeType,
 )
 
+
+@pytest.fixture(autouse=True)
+def stub_embeddings():
+    """Avoid loading the ONNX model in unit tests."""
+    async def fake(texts):
+        return [[0.05] * 384 for _ in texts]
+    with patch("services.worker.src.storage.graph.generate_embeddings", side_effect=fake):
+        yield
+
+
+class _EmptyResult:
+    async def fetchall(self):
+        return []
+
 class MockAsyncCursor:
     def __init__(self, queries_log, fetch_results):
         self.queries_log = queries_log
@@ -76,6 +90,7 @@ class MockAsyncConnection:
         if self.fail_on and self.fail_on in query:
             raise RuntimeError(f"Simulated failure on query: {self.fail_on}")
         self.executed_queries.append({"query": query.strip(), "params": params})
+        return _EmptyResult()
 
     async def close(self):
         pass
@@ -138,6 +153,7 @@ async def test_atomic_transaction_full_flow():
         assert result["mutation_version"] == 43
         assert result["nodes_written"] == 2
         assert result["edges_written"] == 1
+        assert result["conflicts_raised"] == 0
         assert mock_conn.transaction_committed is True
         assert mock_conn.transaction_rolled_back is False
 
@@ -163,7 +179,7 @@ async def test_atomic_transaction_full_flow():
         assert len(embedding_inserts) == 2
         for emb in embedding_inserts:
             assert emb["params"][7] == 43  # new_version parameter
-            assert len(emb["params"][6]) == 1536  # 1536-dim vector
+            assert len(emb["params"][6]) == 384  # bge-small-en-v1.5
 
         # 5. Cypher edges merged
         cypher_edges = [q for q in queries if "MERGE (a)-[r:DEPENDS_ON" in q]
