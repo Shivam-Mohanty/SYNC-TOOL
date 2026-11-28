@@ -18,12 +18,6 @@ _REPO_ROOT = str(Path(__file__).resolve().parents[2])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-if sys.platform == "win32":
-    try:
-        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
-    except Exception:
-        pass
-
 import psycopg
 from psycopg.rows import dict_row
 import redis.asyncio as aioredis
@@ -228,6 +222,11 @@ async def list_active_conflicts(
 
 
 def main() -> None:
+    if sys.platform == "win32":
+        try:
+            asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+        except Exception:
+            pass
     p = argparse.ArgumentParser(description="SYNC TOOL Read-Only MCP Server")
     p.add_argument("--transport", choices=("stdio", "streamable-http"), default="stdio")
     p.add_argument("--host", default="127.0.0.1")

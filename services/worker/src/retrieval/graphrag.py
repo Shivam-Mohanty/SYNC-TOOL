@@ -61,7 +61,8 @@ async def expand(
         cur = await conn.execute(f"""
             SELECT * FROM cypher('{graph_name}', $$
                 MATCH (a)-[r]->(b)
-                WHERE r.branch_id = '{branch_id}' AND (a.id IN [{ids}] OR b.id IN [{ids}])
+                WHERE r.branch_id = '{branch_id}' AND a.branch_id = '{branch_id}' AND b.branch_id = '{branch_id}'
+                  AND (a.id IN [{ids}] OR b.id IN [{ids}])
                 RETURN a.id, a.name, type(r), b.id, b.name
                 LIMIT {MAX_TRIPLES}
             $$) AS (a_id agtype, a_name agtype, rel agtype, b_id agtype, b_name agtype);

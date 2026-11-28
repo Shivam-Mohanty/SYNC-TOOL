@@ -15,8 +15,11 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Set, Tuple
 
 import psycopg
+from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
+import redis.asyncio as aioredis
 
+from ..config import config
 from ..models import ContextExtractionResult, EdgeType
 from ..storage.vector import cosine
 
@@ -24,6 +27,10 @@ DIVERGENCE_THRESHOLD = 0.80     # same slug, summary similarity below this => di
 CONTRADICTION_THRESHOLD = 0.85  # two different constraints on one entity at/above this => same topic, likely contradiction
 CYCLIC_TYPES = {EdgeType.BLOCKS.value, EdgeType.DEPENDS_ON.value}
 CONSTRAINED_BY = EdgeType.CONSTRAINED_BY.value
+
+
+class ConflictAlreadyResolved(ValueError):
+    """Raised when attempting to approve/resolve a conflict that is no longer pending."""
 
 
 @dataclass
@@ -140,7 +147,8 @@ async def load_branch_state(
     cur = await conn.execute(f"""
         SELECT * FROM cypher('{graph_name}', $$
             MATCH (a)-[r]->(b)
-            WHERE r.branch_id = '{branch_id}' AND type(r) IN ['BLOCKS', 'DEPENDS_ON', 'CONSTRAINED_BY']
+            WHERE a.branch_id = '{branch_id}' AND b.branch_id = '{branch_id}' AND r.branch_id = '{branch_id}'
+              AND type(r) IN ['BLOCKS', 'DEPENDS_ON', 'CONSTRAINED_BY']
             RETURN a.id, type(r), b.id
         $$) AS (src agtype, rel agtype, tgt agtype);
     """)
@@ -219,3 +227,97 @@ async def list_branch_conflicts(
         }
         for cid, ctype, ents, existing, proposed, ver, created in await cur.fetchall()
     ]
+
+
+async def approve_conflict(
+    conflict_id: str,
+    workspace_id: str,
+    branch_id: str,
+    actor_id: str,
+    org_id: Optional[str] = None,
+    db_url: Optional[str] = None,
+    conn: Optional[psycopg.AsyncConnection] = None,
+    redis_client: Optional[aioredis.Redis] = None,
+) -> dict:
+    """Atomically approves a pending conflict proposal and commits it without re-running conflict detection."""
+    from ..storage.graph import commit_to_graph_and_vector
+
+    own_conn = conn is None
+    if conn is None:
+        conn = await psycopg.AsyncConnection.connect(db_url or config.db_url)
+
+    try:
+        async with conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                """
+                SELECT proposed, transcript_id::text AS transcript_id, base_version, status
+                FROM context_conflicts
+                WHERE id = %s AND workspace_id = %s AND branch_id = %s;
+                """,
+                (conflict_id, workspace_id, branch_id),
+            )
+            row = await cur.fetchone()
+
+        if not row:
+            raise ValueError(f"Conflict not found: {conflict_id}")
+        if row["status"] != "pending":
+            raise ConflictAlreadyResolved(
+                f"Conflict {conflict_id} is already {row['status']}"
+            )
+
+        raw_proposed = row["proposed"]
+        payload = dict(json.loads(raw_proposed) if isinstance(raw_proposed, str) else raw_proposed)
+        payload.setdefault("has_meaningful_context", True)
+        extraction = ContextExtractionResult.model_validate(payload)
+
+        result = await commit_to_graph_and_vector(
+            workspace_id=workspace_id,
+            branch_id=branch_id,
+            transcript_id=row.get("transcript_id") or "",
+            extraction=extraction,
+            org_id=org_id,
+            db_url=db_url,
+            conn=conn,
+            redis_client=redis_client,
+            actor_id=actor_id,
+            provider="approval",
+            model="human-review",
+            resolve_conflict_id=conflict_id,
+        )
+        result["versions_behind"] = max(0, (result["mutation_version"] - 1) - int(row["base_version"]))
+        result["conflict_id"] = conflict_id
+        return result
+    finally:
+        if own_conn:
+            await conn.close()
+
+
+async def reject_conflict(
+    conflict_id: str,
+    workspace_id: str,
+    branch_id: str,
+    actor_id: str,
+    db_url: Optional[str] = None,
+    conn: Optional[psycopg.AsyncConnection] = None,
+) -> bool:
+    """Marks a pending conflict as rejected. Returns False if missing or already resolved."""
+    own_conn = conn is None
+    if conn is None:
+        conn = await psycopg.AsyncConnection.connect(db_url or config.db_url)
+
+    try:
+        async with conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                """
+                UPDATE context_conflicts
+                SET status = 'rejected', resolved_by = %s, resolved_at = NOW()
+                WHERE id = %s AND workspace_id = %s AND branch_id = %s AND status = 'pending'
+                RETURNING id;
+                """,
+                (actor_id, conflict_id, workspace_id, branch_id),
+            )
+            row = await cur.fetchone()
+        return row is not None
+    finally:
+        if own_conn:
+            await conn.close()

@@ -29,6 +29,46 @@ func TestSanitizeString(t *testing.T) {
 			input:    "Authorization: Bearer my-secret-jwt-token-xyz",
 			expected: "Authorization: Bearer [REDACTED]",
 		},
+		{
+			input:    "Authorization: Bearer abc+/def==",
+			expected: "Authorization: Bearer [REDACTED]",
+		},
+		{
+			input:    "Authorization: Bearer tok:secret_part",
+			expected: "Authorization: Bearer [REDACTED]",
+		},
+		{
+			input:    `{"Authorization":"Bearer abc+/def=="}`,
+			expected: `{"Authorization":"Bearer [REDACTED]"}`,
+		},
+		{
+			input:    "Gemini key AIzaSyD-1234567890abcdefghijklmnopqrstuEXTRA123 failed",
+			expected: "Gemini key [REDACTED] failed",
+		},
+		{
+			input:    "Vault failed with token hvs.CAESIJ1234567890abcdef",
+			expected: "Vault failed with token [REDACTED]",
+		},
+		{
+			input:    "GitHub tokens ghp_1234567890abcdef and github_pat_abcDEF123456",
+			expected: "GitHub tokens [REDACTED] and [REDACTED]",
+		},
+		{
+			input:    `X-Vault-Token: root-dev-token client_secret=my_oauth_secret&code=abc`,
+			expected: `X-Vault-Token: [REDACTED] client_secret=[REDACTED]&code=abc`,
+		},
+		{
+			input:    `"X-Vault-Token":"root-token","client_secret":"gh-secret"`,
+			expected: `"X-Vault-Token":"[REDACTED]","client_secret":"[REDACTED]"`,
+		},
+		{
+			input:    `GET /api/workspaces/111/ws?token=eyJhbGciOiJFZERTQSJ9.payload.sig HTTP/1.1`,
+			expected: `GET /api/workspaces/111/ws?token=[REDACTED] HTTP/1.1`,
+		},
+		{
+			input:    `GET /api/workspaces/111/sse?branch=feat%2Fauth&token=eyJ.abc.def&foo=bar`,
+			expected: `GET /api/workspaces/111/sse?branch=feat%2Fauth&token=[REDACTED]&foo=bar`,
+		},
 	}
 
 	for _, tc := range tests {
@@ -43,9 +83,12 @@ func TestSanitizingWriter(t *testing.T) {
 	var buf bytes.Buffer
 	w := &middleware.SanitizingWriter{Target: &buf}
 
-	_, _ = w.Write([]byte("Leaking sk-1234567890abcdefghijklmnopqrstuvwxyz in logs"))
-	if bytes.Contains(buf.Bytes(), []byte("sk-1234567890")) {
-		t.Fatalf("sanitizing writer failed to scrub key: %s", buf.String())
+	_, _ = w.Write([]byte("Leaking sk-1234567890abcdefghijklmnopqrstuvwxyz and hvs.secret123 and ghp_secretToken12345 and client_secret=topsecret in logs"))
+	if bytes.Contains(buf.Bytes(), []byte("sk-1234567890")) ||
+		bytes.Contains(buf.Bytes(), []byte("hvs.secret123")) ||
+		bytes.Contains(buf.Bytes(), []byte("ghp_secretToken12345")) ||
+		bytes.Contains(buf.Bytes(), []byte("topsecret")) {
+		t.Fatalf("sanitizing writer failed to scrub secrets: %s", buf.String())
 	}
 }
 

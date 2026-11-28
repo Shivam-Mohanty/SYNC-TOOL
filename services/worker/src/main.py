@@ -11,13 +11,7 @@ from .config import config
 from .models import ContextExtractionResult
 from .minimizer import minimize_transcript, format_turns_for_llm
 from .extractor import ContextExtractor
-from .storage.graph import get_last_extraction_ts, commit_to_graph_and_vector
-
-if sys.platform == "win32":
-    try:
-        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
-    except Exception:
-        pass
+from .storage.graph import get_last_extraction_ts, commit_to_graph_and_vector, resolve_branch_id
 
 logging.basicConfig(
     level=logging.INFO,
@@ -29,7 +23,8 @@ async def process_transcript(
     event: dict,
     redis_client: aioredis.Redis,
     extractor: ContextExtractor,
-    commit_fn: Optional[Any] = None
+    commit_fn: Optional[Any] = None,
+    resolve_branch_fn: Optional[Any] = None,
 ) -> bool:
     """
     Processes a single transcript event:
@@ -50,6 +45,11 @@ async def process_transcript(
     workspace_id = event["workspace_id"]
     branch_id = event["branch_id"]
     turns = event.get("turns", [])
+
+    if resolve_branch_fn is not None:
+        branch_id = await resolve_branch_fn(workspace_id, branch_id)
+    elif commit_fn is None:
+        branch_id = await resolve_branch_id(workspace_id, branch_id)
 
     last_ts = await get_last_extraction_ts(workspace_id, branch_id)
     minimized_turns = minimize_transcript(turns, last_ts, config.token_budget)
@@ -172,6 +172,11 @@ async def worker_loop(
     logger.info("Worker loop gracefully stopped")
 
 def main():
+    if sys.platform == "win32":
+        try:
+            asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+        except Exception:
+            pass
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     stop_event = asyncio.Event()

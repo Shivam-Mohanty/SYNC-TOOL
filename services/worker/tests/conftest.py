@@ -1,7 +1,3 @@
-import sys
-import asyncio
-import pytest
+# Unit tests mock psycopg, so they use Windows' default ProactorEventLoop.
+# Live Postgres scripts/entrypoints set WindowsSelectorEventLoopPolicy() in main().
 
-# On Windows, psycopg async requires SelectorEventLoop instead of ProactorEventLoop
-if sys.platform == "win32":
-    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())

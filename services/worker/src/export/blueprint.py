@@ -57,7 +57,7 @@ async def fetch_branch_snapshot(
 
         await cur.execute(
             """
-            SELECT graph_node_id AS id, node_type, name, description
+            SELECT graph_node_id AS id, node_type, name, description, mutation_version
             FROM entity_embeddings
             WHERE workspace_id = %s AND branch_id = %s
             ORDER BY node_type, name;
@@ -73,12 +73,15 @@ async def fetch_branch_snapshot(
             cur = await conn.execute(f"""
                 SELECT * FROM cypher('{graph_name}', $$
                     MATCH (a)-[r]->(b)
-                    WHERE r.branch_id = '{branch_id}'
+                    WHERE r.branch_id = '{branch_id}' AND a.branch_id = '{branch_id}' AND b.branch_id = '{branch_id}'
                     RETURN a.id, a.name, type(r), b.id, b.name
                     LIMIT {MAX_EDGES}
                 $$) AS (a_id agtype, a_name agtype, rel agtype, b_id agtype, b_name agtype);
             """)
-            triples = sorted({tuple(_decode_agtype(x) for x in row) for row in await cur.fetchall()})
+            triples = sorted(
+                {tuple(_decode_agtype(x) for x in row) for row in await cur.fetchall()},
+                key=lambda t: tuple("" if x is None else str(x) for x in t),
+            )
         except psycopg.Error as e:
             if "does not exist" not in str(e):
                 raise

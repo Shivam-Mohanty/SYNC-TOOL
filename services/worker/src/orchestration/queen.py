@@ -137,7 +137,9 @@ async def ask_queen(
     own_conn, own_redis = conn is None, redis_client is None
     conn = conn or await psycopg.AsyncConnection.connect(worker_config.db_url, autocommit=True)
     redis_client = redis_client or aioredis.from_url(worker_config.redis_url)
-    if synthesize and llm is None and worker_config.gemini_api_key:
+    if not synthesize:
+        llm = None
+    elif llm is None and worker_config.gemini_api_key:
         llm = genai.Client(api_key=worker_config.gemini_api_key)
 
     try:

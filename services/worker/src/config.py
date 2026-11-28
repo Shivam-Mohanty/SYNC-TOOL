@@ -10,5 +10,7 @@ class WorkerConfig(BaseModel):
     gemini_api_key: str = os.getenv("GEMINI_API_KEY", "")
     gemini_model: str = os.getenv("GEMINI_MODEL", "gemini-2.0-flash")
     token_budget: int = int(os.getenv("TOKEN_BUDGET", "6000"))
+    api_host: str = os.getenv("WORKER_API_HOST", "0.0.0.0")
+    api_port: int = int(os.getenv("WORKER_API_PORT") or os.getenv("PORT") or "8000")
 
 config = WorkerConfig()

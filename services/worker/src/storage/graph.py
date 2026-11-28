@@ -8,7 +8,12 @@ import redis.asyncio as aioredis
 
 from ..config import config
 from ..models import ContextExtractionResult, NodeType, EdgeType
-from ..orchestration.conflicts import load_branch_state, detect_conflicts, record_conflicts
+from ..orchestration.conflicts import (
+    ConflictAlreadyResolved,
+    load_branch_state,
+    detect_conflicts,
+    record_conflicts,
+)
 from .vector import generate_embeddings
 from .cache import invalidate_branch_cache, broadcast_mutation
 
@@ -103,6 +108,42 @@ async def use_age(conn: psycopg.AsyncConnection) -> None:
     await conn.execute("SET search_path = ag_catalog, '$user', public;")
 
 
+async def resolve_branch_id(
+    workspace_id: str,
+    branch: str,
+    db_url: Optional[str] = None,
+    conn: Optional[psycopg.AsyncConnection] = None,
+) -> str:
+    """Accepts a branch UUID or name ('main'); returns active branch UUID or raises ValueError."""
+    if not isinstance(branch, str) or not branch.strip():
+        raise ValueError(f"Unknown branch {branch!r} for workspace {workspace_id}")
+    branch = branch.strip()
+
+    close_conn = False
+    if conn is None:
+        conn = await psycopg.AsyncConnection.connect(db_url or config.db_url)
+        close_conn = True
+
+    try:
+        async with conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                """
+                SELECT id::text AS id
+                FROM branches
+                WHERE workspace_id = %s AND (id::text = %s OR name = %s) AND is_active = TRUE
+                LIMIT 1;
+                """,
+                (workspace_id, branch, branch),
+            )
+            row = await cur.fetchone()
+        if not row:
+            raise ValueError(f"Unknown branch {branch!r} for workspace {workspace_id}")
+        return row["id"] if isinstance(row, dict) else row[0]
+    finally:
+        if close_conn:
+            await conn.close()
+
+
 async def get_last_extraction_ts(
     workspace_id: str,
     branch_id: str,
@@ -156,6 +197,7 @@ async def commit_to_graph_and_vector(
     model: str = "unknown",
     prompt_tokens: int = 0,
     completion_tokens: int = 0,
+    resolve_conflict_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Persists validated extraction entities to Apache AGE per-tenant graph and pgvector
@@ -231,12 +273,29 @@ async def commit_to_graph_and_vector(
                 provider, model, prompt_tokens, completion_tokens,
             ))
 
-            # Conflict gate: withhold conflicting entities, record proposals in the same transaction
-            state = await load_branch_state(conn, graph_name, branch_id, extraction)
-            clean, conflicts = detect_conflicts(extraction, vectors, state)
-            await record_conflicts(conn, workspace_id, branch_id, resolved_transcript_id, new_version, conflicts)
-            keep_nodes = {n.id for n in clean.nodes}
-            keep_edges = {(e.source_id, e.target_id, e.edge_type.value) for e in clean.edges}
+            if resolve_conflict_id is not None:
+                async with conn.cursor(row_factory=dict_row) as cur:
+                    await cur.execute("""
+                        UPDATE context_conflicts
+                        SET status = 'approved', resolved_by = %s, resolved_at = NOW()
+                        WHERE id = %s AND workspace_id = %s AND branch_id = %s AND status = 'pending'
+                        RETURNING id;
+                    """, (resolved_actor_id, resolve_conflict_id, workspace_id, branch_id))
+                    resolved_row = await cur.fetchone()
+                    if not resolved_row:
+                        raise ConflictAlreadyResolved(
+                            f"Conflict {resolve_conflict_id} is not pending or not found"
+                        )
+                conflicts = []
+                keep_nodes = {n.id for n in extraction.nodes}
+                keep_edges = {(e.source_id, e.target_id, e.edge_type.value) for e in extraction.edges}
+            else:
+                # Conflict gate: withhold conflicting entities, record proposals in the same transaction
+                state = await load_branch_state(conn, graph_name, branch_id, extraction)
+                clean, conflicts = detect_conflicts(extraction, vectors, state)
+                await record_conflicts(conn, workspace_id, branch_id, resolved_transcript_id, new_version, conflicts)
+                keep_nodes = {n.id for n in clean.nodes}
+                keep_edges = {(e.source_id, e.target_id, e.edge_type.value) for e in clean.edges}
 
             nodes_written = 0
             for nid, label, name, summ, raw_summary in validated_nodes:
@@ -245,9 +304,9 @@ async def commit_to_graph_and_vector(
                 # FIX #1: parameterized Cypher generation with validated slugs and labels
                 cypher_vertex = f"""
                     SELECT * FROM cypher('{graph_name}', $$
-                        MERGE (v:{label} {{id: '{nid}'}})
+                        MERGE (v:{label} {{id: '{nid}', branch_id: '{branch_id}'}})
                         SET v.name='{name}', v.summary='{summ}',
-                            v.branch_id='{branch_id}', v.updated_at=timestamp()
+                            v.updated_at=timestamp()
                         RETURN v
                     $$) AS (v agtype);
                 """
@@ -261,7 +320,9 @@ async def commit_to_graph_and_vector(
                          description, embedding, mutation_version)
                     VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                     ON CONFLICT (branch_id, graph_node_id) DO UPDATE
-                        SET description = EXCLUDED.description,
+                        SET node_type = EXCLUDED.node_type,
+                            name = EXCLUDED.name,
+                            description = EXCLUDED.description,
                             embedding = EXCLUDED.embedding,
                             mutation_version = EXCLUDED.mutation_version,
                             updated_at = NOW();
@@ -274,7 +335,7 @@ async def commit_to_graph_and_vector(
                     continue
                 cypher_edge = f"""
                     SELECT * FROM cypher('{graph_name}', $$
-                        MATCH (a {{id:'{src}'}}), (b {{id:'{tgt}'}})
+                        MATCH (a {{id:'{src}', branch_id:'{branch_id}'}}), (b {{id:'{tgt}', branch_id:'{branch_id}'}})
                         MERGE (a)-[r:{etype} {{branch_id:'{branch_id}'}}]->(b)
                         RETURN r
                     $$) AS (r agtype);

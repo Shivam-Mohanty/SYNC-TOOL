@@ -1,5 +1,5 @@
 import asyncio
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 from services.worker.src.main import process_transcript, worker_loop
 from services.worker.src.models import ContextExtractionResult, ExtractedNode, NodeType
 from services.worker.src.extractor import ContextExtractor
@@ -68,7 +68,8 @@ def test_worker_consumer_acks_on_success():
             stop_event.set()
 
         asyncio.create_task(run_worker())
-        await worker_loop(redis_client=mock_redis, extractor=mock_extractor, stop_event=stop_event)
+        with patch("services.worker.src.main.resolve_branch_id", AsyncMock(return_value="branch-uuid-1")):
+            await worker_loop(redis_client=mock_redis, extractor=mock_extractor, stop_event=stop_event)
 
         # Verify message was ACK'd
         mock_redis.xack.assert_called_once()
@@ -97,7 +98,8 @@ def test_worker_consumer_routes_to_dlq_on_error():
             stop_event.set()
 
         asyncio.create_task(run_worker())
-        await worker_loop(redis_client=mock_redis, extractor=mock_extractor, stop_event=stop_event)
+        with patch("services.worker.src.main.resolve_branch_id", AsyncMock(return_value="branch-uuid-1")):
+            await worker_loop(redis_client=mock_redis, extractor=mock_extractor, stop_event=stop_event)
 
         # Verify pushed to DLQ
         mock_redis.xadd.assert_called_once()

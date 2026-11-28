@@ -7,11 +7,16 @@ import (
 )
 
 var (
-	// Regex patterns matching OpenAI, Gemini, and Anthropic API keys
-	openAIRegex    = regexp.MustCompile(`sk-[a-zA-Z0-9_\-]{20,}`)
-	geminiRegex    = regexp.MustCompile(`AIza[0-9A-Za-z\-_]{35}`)
-	anthropicRegex = regexp.MustCompile(`ant-[a-zA-Z0-9_\-]{20,}`)
-	bearerRegex    = regexp.MustCompile(`(?i)Bearer\s+[a-zA-Z0-9_\-\.]+`)
+	// Regex patterns matching OpenAI, Gemini, Anthropic, Vault, and GitHub secrets
+	openAIRegex       = regexp.MustCompile(`sk-[a-zA-Z0-9_\-]{20,}`)
+	geminiRegex       = regexp.MustCompile(`AIza[0-9A-Za-z\-_]{35,}`)
+	anthropicRegex    = regexp.MustCompile(`ant-[a-zA-Z0-9_\-]{20,}`)
+	bearerRegex       = regexp.MustCompile(`(?i)Bearer\s+[^\s"',;]+`)
+	vaultTokenRegex   = regexp.MustCompile(`hvs\.[^\s"'\x60,;)]+`)
+	githubTokenRegex  = regexp.MustCompile(`(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)`)
+	vaultHeaderRegex  = regexp.MustCompile(`(?i)("?X-Vault-Token"?\s*[:=]\s*["']?)[^\s"',;]+`)
+	clientSecretRegex = regexp.MustCompile(`(?i)("?client_secret"?\s*[:=]\s*["']?)[^\s"',;&]+`)
+	queryTokenRegex   = regexp.MustCompile(`(?i)([?&]token=)[^&\s"'\x60,;)]+`)
 )
 
 // SanitizeString scrubs secret patterns and replaces them with [REDACTED].
@@ -20,6 +25,11 @@ func SanitizeString(s string) string {
 	s = geminiRegex.ReplaceAllString(s, "[REDACTED]")
 	s = anthropicRegex.ReplaceAllString(s, "[REDACTED]")
 	s = bearerRegex.ReplaceAllString(s, "Bearer [REDACTED]")
+	s = vaultTokenRegex.ReplaceAllString(s, "[REDACTED]")
+	s = githubTokenRegex.ReplaceAllString(s, "[REDACTED]")
+	s = vaultHeaderRegex.ReplaceAllString(s, "${1}[REDACTED]")
+	s = clientSecretRegex.ReplaceAllString(s, "${1}[REDACTED]")
+	s = queryTokenRegex.ReplaceAllString(s, "${1}[REDACTED]")
 	return s
 }
 

@@ -36,11 +36,18 @@ type VaultDBKeyResolver struct {
 }
 
 func NewVaultDBKeyResolver(db *sql.DB, vaultAddr, vaultToken string) *VaultDBKeyResolver {
+	return NewVaultDBKeyResolverWithClient(db, vaultAddr, vaultToken, nil)
+}
+
+func NewVaultDBKeyResolverWithClient(db *sql.DB, vaultAddr, vaultToken string, client *http.Client) *VaultDBKeyResolver {
+	if client == nil {
+		client = &http.Client{}
+	}
 	return &VaultDBKeyResolver{
 		db:         db,
 		vaultAddr:  strings.TrimRight(vaultAddr, "/"),
 		vaultToken: vaultToken,
-		httpClient: &http.Client{},
+		httpClient: client,
 	}
 }
 

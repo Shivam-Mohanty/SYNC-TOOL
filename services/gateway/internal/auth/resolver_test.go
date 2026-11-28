@@ -88,6 +88,22 @@ func (r *fakeRows) Next(dest []driver.Value) error {
 	return nil
 }
 
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func newHandlerClient(h http.Handler) *http.Client {
+	return &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			return rec.Result(), nil
+		}),
+	}
+}
+
 func TestVaultDBKeyResolver_UnwrapAndDecrypt(t *testing.T) {
 	dek := make([]byte, 32)
 	if _, err := rand.Read(dek); err != nil {
@@ -99,7 +115,7 @@ func TestVaultDBKeyResolver_UnwrapAndDecrypt(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	vaultSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	vaultHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/transit/decrypt/workspace-kek" {
 			http.NotFound(w, r)
 			return
@@ -113,8 +129,9 @@ func TestVaultDBKeyResolver_UnwrapAndDecrypt(t *testing.T) {
 				"plaintext": base64.StdEncoding.EncodeToString(dek),
 			},
 		})
-	}))
-	defer vaultSrv.Close()
+	})
+	vaultClient := newHandlerClient(vaultHandler)
+	vaultAddr := "http://vault.local"
 
 	sql.Register("fake_pg_found", &fakeDriver{row: fakeRow{
 		encDEK:   []byte("vault:v1:wrapped-dek"),
@@ -128,7 +145,7 @@ func TestVaultDBKeyResolver_UnwrapAndDecrypt(t *testing.T) {
 	}
 	defer db.Close()
 
-	resolver := auth.NewVaultDBKeyResolver(db, vaultSrv.URL, "test-vault-token")
+	resolver := auth.NewVaultDBKeyResolverWithClient(db, vaultAddr, "test-vault-token", vaultClient)
 	got, err := resolver.ResolveWorkspaceKey(context.Background(), "ws-1", "openai")
 	if err != nil {
 		t.Fatalf("ResolveWorkspaceKey failed: %v", err)
@@ -138,7 +155,7 @@ func TestVaultDBKeyResolver_UnwrapAndDecrypt(t *testing.T) {
 	}
 
 	// Vault error propagates as ErrVaultDecryption
-	badVault := auth.NewVaultDBKeyResolver(db, vaultSrv.URL, "wrong-token")
+	badVault := auth.NewVaultDBKeyResolverWithClient(db, vaultAddr, "wrong-token", vaultClient)
 	_, err = badVault.ResolveWorkspaceKey(context.Background(), "ws-1", "openai")
 	if !errors.Is(err, auth.ErrVaultDecryption) {
 		t.Fatalf("expected ErrVaultDecryption, got %v", err)
@@ -148,7 +165,7 @@ func TestVaultDBKeyResolver_UnwrapAndDecrypt(t *testing.T) {
 	sql.Register("fake_pg_empty", &fakeDriver{row: fakeRow{found: false}})
 	emptyDB, _ := sql.Open("fake_pg_empty", "")
 	defer emptyDB.Close()
-	emptyResolver := auth.NewVaultDBKeyResolver(emptyDB, vaultSrv.URL, "test-vault-token")
+	emptyResolver := auth.NewVaultDBKeyResolverWithClient(emptyDB, vaultAddr, "test-vault-token", vaultClient)
 	_, err = emptyResolver.ResolveWorkspaceKey(context.Background(), "ws-missing", "openai")
 	if !errors.Is(err, auth.ErrKeyNotFound) {
 		t.Fatalf("expected ErrKeyNotFound, got %v", err)
